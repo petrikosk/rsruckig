@@ -26,6 +26,8 @@ use crate::{
 use crate::alloc::{format, vec, vec::Vec};
 use core::fmt;
 
+const COLLINEARITY_EPS: f64 = 1e-12;
+
 /// Highest constrained derivative of a DoF, selecting the profile family
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileOrder {
@@ -194,50 +196,83 @@ impl<const DOF: usize> TargetCalculator<DOF> {
             self.pd[dof] = inp.target_position[dof] - inp.current_position[dof];
         }
 
-        let mut scale_vector: Option<&DataArrayOrVec<f64, DOF>> = None;
-        let mut scale_dof: Option<usize> = None;
+        let dofs = self.degrees_of_freedom;
+        let synchronizations = &self.inp_per_dof_synchronization;
+        let is_phase_synchronized =
+            |dof: &usize| inp.enabled[*dof] && synchronizations[*dof] == Synchronization::Phase;
+        let tolerance = |vectors: &[&DataArrayOrVec<f64, DOF>]| {
+            let magnitude = vectors
+                .iter()
+                .flat_map(|vector| {
+                    (0..dofs)
+                        .filter(is_phase_synchronized)
+                        .map(|dof| vector[dof].abs())
+                })
+                .fold(1.0, f64::max);
+            COLLINEARITY_EPS * magnitude
+        };
+        let pd_eps = tolerance(&[&inp.current_position, &inp.target_position]);
+        let v0_eps = tolerance(&[&inp.current_velocity]);
+        let a0_eps = tolerance(&[&inp.current_acceleration]);
+        let vf_eps = tolerance(&[&inp.target_velocity]);
+        let af_eps = tolerance(&[&inp.target_acceleration]);
+
+        let mut scale_vector: Option<(&DataArrayOrVec<f64, DOF>, f64, bool, usize)> = None;
         for dof in 0..self.degrees_of_freedom {
             if self.inp_per_dof_synchronization[dof] != Synchronization::Phase {
                 continue;
             }
 
             if self.inp_per_dof_control_interface[dof] == ControlInterface::Position
-                && self.pd[dof].abs() > self.eps
+                && self.pd[dof].abs() > pd_eps
             {
-                scale_vector = Some(&self.pd);
-                scale_dof = Some(dof);
+                scale_vector = Some((&self.pd, pd_eps, true, dof));
                 break;
-            } else if inp.current_velocity[dof].abs() > self.eps {
-                scale_vector = Some(&inp.current_velocity);
-                scale_dof = Some(dof);
+            } else if inp.current_velocity[dof].abs() > v0_eps {
+                scale_vector = Some((&inp.current_velocity, v0_eps, false, dof));
                 break;
-            } else if inp.current_acceleration[dof].abs() > self.eps {
-                scale_vector = Some(&inp.current_acceleration);
-                scale_dof = Some(dof);
+            } else if inp.current_acceleration[dof].abs() > a0_eps {
+                scale_vector = Some((&inp.current_acceleration, a0_eps, false, dof));
                 break;
-            } else if inp.target_velocity[dof].abs() > self.eps {
-                scale_vector = Some(&inp.target_velocity);
-                scale_dof = Some(dof);
+            } else if inp.target_velocity[dof].abs() > vf_eps {
+                scale_vector = Some((&inp.target_velocity, vf_eps, false, dof));
                 break;
-            } else if inp.target_acceleration[dof].abs() > self.eps {
-                scale_vector = Some(&inp.target_acceleration);
-                scale_dof = Some(dof);
+            } else if inp.target_acceleration[dof].abs() > af_eps {
+                scale_vector = Some((&inp.target_acceleration, af_eps, false, dof));
                 break;
             }
         }
 
-        if scale_dof.is_none() {
+        let Some((scale_vector, scale_eps, scales_position, first_dof)) = scale_vector else {
             return false; // Zero everywhere is in theory collinear, but that trivial case is better handled elsewhere
+        };
+
+        // The largest component keeps the rounding error of the scale factors smallest
+        let mut scale_dof = first_dof;
+        for dof in first_dof + 1..self.degrees_of_freedom {
+            if self.inp_per_dof_synchronization[dof] == Synchronization::Phase
+                && (!scales_position
+                    || self.inp_per_dof_control_interface[dof] == ControlInterface::Position)
+                && scale_vector[dof].abs() > scale_vector[scale_dof].abs()
+            {
+                scale_dof = dof;
+            }
         }
+        let scale = scale_vector[scale_dof];
+        let pd_scale = self.pd[scale_dof] / scale;
+        let v0_scale = inp.current_velocity[scale_dof] / scale;
+        let vf_scale = inp.target_velocity[scale_dof] / scale;
+        let a0_scale = inp.current_acceleration[scale_dof] / scale;
+        let af_scale = inp.target_acceleration[scale_dof] / scale;
 
-        let scale = scale_vector.unwrap()[scale_dof.unwrap()];
-        let pd_scale = self.pd[scale_dof.unwrap()] / scale;
-        let v0_scale = inp.current_velocity[scale_dof.unwrap()] / scale;
-        let vf_scale = inp.target_velocity[scale_dof.unwrap()] / scale;
-        let a0_scale = inp.current_acceleration[scale_dof.unwrap()] / scale;
-        let af_scale = inp.target_acceleration[scale_dof.unwrap()] / scale;
+        // A rounding error of the scale vector carries over to the scaled values
+        let pd_eps = pd_eps + pd_scale.abs() * scale_eps;
+        let v0_eps = v0_eps + v0_scale.abs() * scale_eps;
+        let a0_eps = a0_eps + a0_scale.abs() * scale_eps;
+        let vf_eps = vf_eps + vf_scale.abs() * scale_eps;
+        let af_eps = af_eps + af_scale.abs() * scale_eps;
 
-        let scale_limiting = scale_vector.unwrap()[limiting_dof];
+        let scale_limiting = scale_vector[limiting_dof];
         let mut control_limiting = if limiting_direction == Direction::UP {
             inp.max_jerk[limiting_dof]
         } else {
@@ -256,13 +291,13 @@ impl<const DOF: usize> TargetCalculator<DOF> {
                 continue;
             }
 
-            let current_scale = scale_vector.unwrap()[dof];
+            let current_scale = scale_vector[dof];
             if (self.inp_per_dof_control_interface[dof] == ControlInterface::Position
-                && (self.pd[dof] - pd_scale * current_scale).abs() > self.eps)
-                || (inp.current_velocity[dof] - v0_scale * current_scale).abs() > self.eps
-                || (inp.current_acceleration[dof] - a0_scale * current_scale).abs() > self.eps
-                || (inp.target_velocity[dof] - vf_scale * current_scale).abs() > self.eps
-                || (inp.target_acceleration[dof] - af_scale * current_scale).abs() > self.eps
+                && (self.pd[dof] - pd_scale * current_scale).abs() > pd_eps)
+                || (inp.current_velocity[dof] - v0_scale * current_scale).abs() > v0_eps
+                || (inp.current_acceleration[dof] - a0_scale * current_scale).abs() > a0_eps
+                || (inp.target_velocity[dof] - vf_scale * current_scale).abs() > vf_eps
+                || (inp.target_acceleration[dof] - af_scale * current_scale).abs() > af_eps
             {
                 return false;
             }

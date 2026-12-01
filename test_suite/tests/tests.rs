@@ -1358,6 +1358,61 @@ fn phase_synchronization_reports_retained_profiles() {
 }
 
 #[test]
+fn phase_synchronization_accepts_inputs_collinear_up_to_rounding_errors() {
+    let mut planner = Ruckig::<3, IgnoreErrorHandler>::new(None, 0.01);
+    let mut input = InputParameter::new(None);
+    input.synchronization = Synchronization::Phase;
+    input.target_position = daov_stack![1.0, -0.4, 0.25];
+    input.current_velocity = daov_stack![0.5, -0.2 * (1.0 + 1e-12), 0.125];
+    input.current_acceleration = daov_stack![-0.3, 0.12, -0.075];
+    input.max_velocity = daov_stack![1.0, 1.0, 1.0];
+    input.max_acceleration = daov_stack![2.0, 2.0, 2.0];
+    input.max_jerk = daov_stack![5.0, 5.0, 5.0];
+    let mut trajectory = Trajectory::new(None);
+
+    assert_eq!(
+        planner.calculate(&input, &mut trajectory).unwrap(),
+        RuckigResult::Working
+    );
+    assert_eq!(trajectory.phase_synchronized_sections(), &[true]);
+
+    input.current_velocity = daov_stack![0.5, -0.2 * (1.0 + 1e-6), 0.125];
+    assert_eq!(
+        planner.calculate(&input, &mut trajectory).unwrap(),
+        RuckigResult::Working
+    );
+    assert_eq!(trajectory.phase_synchronized_sections(), &[false]);
+}
+
+#[test]
+fn phase_synchronization_holds_from_states_sampled_on_a_phase_synchronized_trajectory() {
+    let mut planner = Ruckig::<3, IgnoreErrorHandler>::new(None, 0.01);
+    let mut input = InputParameter::new(None);
+    input.synchronization = Synchronization::Phase;
+    input.target_position = daov_stack![4.0, -1.3, 0.7];
+    input.max_velocity = daov_stack![3.0, 3.0, 3.0];
+    input.max_acceleration = daov_stack![1.0, 1.0, 1.0];
+    input.max_jerk = daov_stack![50.0, 50.0, 50.0];
+    let mut trajectory = Trajectory::new(None);
+    planner.calculate(&input, &mut trajectory).unwrap();
+    assert_eq!(trajectory.phase_synchronized_sections(), &[true]);
+
+    let mut remaining = Trajectory::new(None);
+    for state in trajectory.at_times((1..400).map(|step| step as f64 * 0.01)) {
+        input.current_position = state.position;
+        input.current_velocity = state.velocity;
+        input.current_acceleration = state.acceleration;
+        planner.calculate(&input, &mut remaining).unwrap();
+        assert_eq!(
+            remaining.phase_synchronized_sections(),
+            &[true],
+            "from the state at {} s",
+            state.time
+        );
+    }
+}
+
+#[test]
 fn mixed_synchronization_is_not_reported_as_shared_phase() {
     let mut planner = Ruckig::<3, IgnoreErrorHandler>::new(None, 0.01);
     let mut input = InputParameter::new(None);
