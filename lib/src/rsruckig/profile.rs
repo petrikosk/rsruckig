@@ -18,6 +18,7 @@ const J_EPS: f64 = 1e-12;
 const P_PRECISION: f64 = 1e-8;
 const V_PRECISION: f64 = 1e-8;
 const A_PRECISION: f64 = 1e-10;
+const T_PRECISION: f64 = 1e-12;
 
 const T_MAX: f64 = 1e12;
 
@@ -510,10 +511,11 @@ impl Profile {
         a_max: f64,
         a_min: f64,
     ) -> bool {
-        if robust.is_some() {
-            // Durations that are negative by rounding
+        // Durations that are negative by rounding, e.g. of the phase that
+        // brings a state at the velocity limit to zero acceleration
+        if self.t.iter().any(|t| *t < 0.0) {
             let magnitude: f64 = self.t.iter().map(|t| t.abs()).sum();
-            let tolerance = 8.0 * f64::EPSILON * f64::max(1.0, magnitude);
+            let tolerance = f64::max(T_PRECISION, 8.0 * f64::EPSILON * magnitude);
             for t in self.t.iter_mut() {
                 if *t < 0.0 && *t > -tolerance {
                     *t = 0.0;

@@ -525,3 +525,28 @@ fn test_position_at_profile_borders_and_high_limits() {
         }
     }
 }
+
+#[test]
+fn test_position_ramping_into_velocity_limit() {
+    let mut input = InputParameter::<1>::new(None);
+    input.target_position = daov_stack![3.0];
+    input.max_velocity = daov_stack![1.0];
+    input.max_acceleration = daov_stack![2.0];
+    input.max_jerk = daov_stack![50.0];
+    let traj = calculate(&input);
+
+    for step in 40..60 {
+        let time = step as f64 * 0.01;
+        let state = traj.state_at(time);
+        input.current_position = state.position;
+        input.current_velocity = state.velocity;
+        input.current_acceleration = state.acceleration;
+        let remaining = calculate(&input);
+        assert_float_eq!(
+            remaining.get_duration(),
+            traj.get_duration() - time,
+            abs <= 1e-9,
+            "from the state at {time} s"
+        );
+    }
+}
