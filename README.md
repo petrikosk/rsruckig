@@ -671,6 +671,26 @@ against following versions
 Rust version is a port of the original C++ community version, excluding the cloud client. Three Ruckig Pro features -
 position limits, the tracking interface and intermediate waypoints - are implemented independently in this port.
 
+### Fixes in 3.3.1
+
+Two fixes for replanning from a state sampled on a running trajectory, both contributed by
+[oroulet](https://github.com/oroulet). Upstream C++ Ruckig behaves like 3.3.0 for these inputs, so the results differ
+from upstream on purpose.
+
+- Phase synchronization is kept for inputs that are collinear only up to rounding errors
+  ([#20](https://github.com/petrikosk/rsruckig/pull/20)). The collinearity check compared with an absolute
+  `f64::EPSILON`, so a state sampled from a phase-synchronized trajectory fell back to time synchronization and left
+  the straight line. The check now uses the tolerance `1e-12 * max(1, magnitude)` of the compared quantities. Inputs
+  that are clearly not collinear still fall back, and every profile is still checked against its target and limits.
+  A section reported by `Trajectory::phase_synchronized_sections()` is therefore a straight line up to these rounding
+  errors (about `1e-9` for inputs of magnitude `1e3`).
+- A state that reaches the velocity limit exactly when its acceleration vanishes no longer gets a much slower
+  trajectory ([#21](https://github.com/petrikosk/rsruckig/pull/21)), e.g. 5.5 s instead of the remaining 3.04 s.
+  A phase duration that is negative by rounding (down to about `-1e-14`) made step 1 reject all profiles at the
+  velocity limit. Durations negative by less than `1e-12` are now taken for zero in the regular profile check too.
+
+Trajectories of other inputs are unchanged.
+
 ### Changes in 3.3.0
 
 - New: `Trajectory::phase_synchronized_sections()` reports for each section whether the solver kept the shared phase
