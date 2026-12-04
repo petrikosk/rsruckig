@@ -1,24 +1,44 @@
 use rsruckig::prelude::*;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 /// Counting allocator to verify the allocation-free steady state of Trackig
 struct CountingAllocator;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static COUNTING: AtomicBool = AtomicBool::new(false);
+// The tests of this file run in parallel threads of one process. Counting per
+// thread keeps the set-up allocations of one test (and those of the test
+// harness) out of the count of the other.
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
+        // `try_with`: the allocator is also called while a thread is torn down
+        let _ = COUNTING.try_with(|counting| {
+            if counting.get() {
+                let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+            }
+        });
         System.alloc(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         System.dealloc(ptr, layout)
     }
+}
+
+/// Start counting the heap allocations of the current thread
+fn start_counting() {
+    ALLOCATIONS.with(|count| count.set(0));
+    COUNTING.with(|counting| counting.set(true));
+}
+
+/// Stop counting and return the number of allocations since `start_counting`
+fn stop_counting() -> usize {
+    COUNTING.with(|counting| counting.set(false));
+    ALLOCATIONS.with(|count| count.get())
 }
 
 #[global_allocator]
@@ -50,8 +70,7 @@ fn test_tracking_steady_state_is_allocation_free() {
     }
 
     // Steady state must not allocate
-    ALLOCATIONS.store(0, Ordering::Relaxed);
-    COUNTING.store(true, Ordering::Relaxed);
+    start_counting();
     for i in 100..1100 {
         let t = i as f64 * DT;
         target.position[0] = (2.0 * t).sin();
@@ -59,9 +78,7 @@ fn test_tracking_steady_state_is_allocation_free() {
         otg.update(&target, &input, &mut output).unwrap();
         output.pass_to_input(&mut input);
     }
-    COUNTING.store(false, Ordering::Relaxed);
-
-    let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+    let allocations = stop_counting();
     assert_eq!(
         allocations, 0,
         "steady-state tracking made {allocations} heap allocations"
@@ -98,15 +115,12 @@ fn test_heap_mode_retarget_is_allocation_free() {
 
     // Each iteration alternates the target, so `update` recalculates every cycle and
     // copies the input into `current_input`. That copy must reuse existing storage.
-    ALLOCATIONS.store(0, Ordering::Relaxed);
-    COUNTING.store(true, Ordering::Relaxed);
+    start_counting();
     for i in 0..1000 {
         let input = if i % 2 == 0 { &input_a } else { &input_b };
         otg.update(input, &mut output).unwrap();
     }
-    COUNTING.store(false, Ordering::Relaxed);
-
-    let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+    let allocations = stop_counting();
     assert_eq!(
         allocations, 0,
         "heap-mode retarget made {allocations} heap allocations"
